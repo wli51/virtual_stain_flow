@@ -52,6 +52,50 @@ def _channel_names(names: list[str] | str | None, count: int, prefix: str) -> li
     return names
 
 
+def _preserves_geometry(transform) -> bool:
+    """Unknown callables must explicitly guarantee unchanged pixel coordinates."""
+    from ..transforms.channelwise import ChannelwiseTransform
+    from ..transforms.gamma import ContinuousGammaTransform
+    from ..transforms.normalizations import MaxScaleNormalize, ZScoreNormalize
+
+    if transform is None:
+        return True
+    declared = getattr(transform, 'preserves_geometry', None)
+    if declared is not None:
+        return declared is True
+    # Exact types: a subclass may override apply with a spatial operation.
+    if type(transform) in (MaxScaleNormalize, ZScoreNormalize, ContinuousGammaTransform):
+        return True
+    if type(transform) is ChannelwiseTransform:
+        return all(_preserves_geometry(t) for t in transform.transforms)
+    return False
+
+
+def _source_preserves_geometry(dataset) -> bool:
+    """Check every layer whose pixels are materialized, including wrappers."""
+    from .base_wrapper_dataset import BaseWrapperDataset
+    from .crop_dataset import CropImageDataset
+    from .monai_aug_adapter_dataset import MonaiAdapter
+
+    while isinstance(dataset, (Subset, BaseWrapperDataset)):
+        if isinstance(dataset, Subset):
+            dataset = dataset.dataset
+            continue
+        if type(dataset) is MonaiAdapter:
+            if not _preserves_geometry(dataset._transform):
+                return False
+        elif getattr(dataset, 'preserves_geometry', False) is not True:
+            return False
+        dataset = dataset._dataset
+    if isinstance(dataset, RAMCacheDataset):
+        return _preserves_geometry(dataset.transform)
+    if isinstance(dataset, CropImageDataset):
+        return all(_preserves_geometry(t) for t in (
+            *dataset.transforms, *dataset.input_transforms, *dataset.target_transforms
+        ))
+    return False
+
+
 class RAMCacheDataset(Dataset):
     """
     CPU tensors (N,C,H,W), with optional per-access paired transform.
@@ -126,13 +170,18 @@ class RAMCacheDataset(Dataset):
         :param transform: Transform to apply per access.
         :param input_channel_keys: Names of input channels.
         :param target_channel_keys: Names of target channels.
-        :param preserve_crop_context: Whether to preserve crop contexts.
+        :param preserve_crop_context: Preserve source crop contexts only when all
+            materialized transforms preserve geometry (known intensity transforms
+            or callables/wrappers declaring ``preserves_geometry = True``).
+            Unknown spatial mappings discard context; later crops use the cached
+            image as their local FOV instead of inheriting source coordinates.
         :return: A new RAMCacheDataset instance.
         """
         indices = list(range(len(dataset))) if indices is None else list(indices)
         if not indices:
             raise ValueError('Cannot cache an empty dataset')
         leaf, _ = resolve_dataset_index(dataset, indices[0])
+        preserve_crop_context = preserve_crop_context and _source_preserves_geometry(dataset)
         inputs = targets = None
         contexts, raw_cache = [], {}
         from .crop_dataset import CropImageDataset
@@ -149,6 +198,10 @@ class RAMCacheDataset(Dataset):
             targets[pos].copy_(y)
             if preserve_crop_context:
                 context = crop_context_after_access(dataset, index)
+                if context is not None:
+                    _, _, w, h = context.coords
+                    if x.shape[-2:] != (h, w) or y.shape[-2:] != (h, w):
+                        context = None
                 if context is not None and isinstance(leaf, CropImageDataset):
                     key = leaf.crop_info.manifest_idx
                     if key not in raw_cache:

@@ -93,6 +93,69 @@ def test_native_crop_cache_context(crop_dataset):
     assert no_context.crop_context(0) is None
 
 
+def test_materialized_transform_context(cache):
+    crops = cache.crop({0: [((3, 4), 4, 4)]})
+
+    def flip(x, y):
+        return x.flip(-1), y.flip(-1)
+
+    source = Subset(crops.with_transform(flip), [0])
+    materialized = RAMCacheDataset.from_dataset(source)
+    torch.testing.assert_close(materialized.inputs[0], crops.inputs[0].flip(-1))
+    assert materialized.crop_context(0) is None
+    # A subsequent crop may establish a new local FOV, not reuse the old one.
+    nested = materialized.crop({0: [((1, 0), 2, 2)]})
+    context = nested.crop_context(0)
+    assert context.coords == (1, 0, 2, 2)
+    torch.testing.assert_close(context.input_image, materialized.inputs[0])
+
+    def brighten(x, y):
+        return x + 1, y + 1
+
+    brighten.preserves_geometry = True
+    preserved = RAMCacheDataset.from_dataset(crops.with_transform(brighten))
+    assert preserved.crop_context(0).coords == (3, 4, 4, 4)
+    assert preserved.crop({0: [((1, 0), 2, 2)]}).crop_context(0).coords == (4, 4, 2, 2)
+
+    def resize(x, y):
+        return x[:, ::2, ::2], y[:, ::2, ::2]
+
+    resize.preserves_geometry = True
+    assert RAMCacheDataset.from_dataset(crops.with_transform(resize)).crop_context(0) is None
+
+
+@pytest.mark.parametrize('group', ['transforms', 'input_transforms', 'target_transforms'])
+def test_native_transform_context(crop_dataset, group):
+    from virtual_stain_flow.transforms.channelwise import ChannelwiseTransform
+    from virtual_stain_flow.transforms.normalizations import MaxScaleNormalize
+
+    class Flip(MaxScaleNormalize):
+        def apply(self, img, **params):
+            return np.flip(img, axis=-1).copy()
+
+    crop_dataset.input_channel_keys = ['input_ch1']
+    setattr(crop_dataset, group, [ChannelwiseTransform([MaxScaleNormalize(10)])])
+    preserved = RAMCacheDataset.from_dataset(crop_dataset, indices=[0])
+    assert preserved.crop_context(0).coords == (0, 0, 4, 4)
+
+    setattr(crop_dataset, group, [ChannelwiseTransform([Flip(10)])])
+    assert RAMCacheDataset.from_dataset(crop_dataset, indices=[0]).crop_context(0) is None
+
+
+def test_materialized_wrapper_context(cache):
+    from virtual_stain_flow.datasets.monai_aug_adapter_dataset import MonaiAdapter
+
+    crops = cache.crop({0: [((3, 4), 4, 4)]})
+    wrapped = MonaiAdapter(Subset(crops, [0]), transform=lambda sample: {
+        key: value.flip(-1) for key, value in sample.items()
+    })
+    materialized = RAMCacheDataset.from_dataset(Subset(wrapped, [0]))
+    torch.testing.assert_close(materialized.inputs[0], crops.inputs[0].flip(-1))
+    assert materialized.crop_context(0) is None
+    wrapped._transform = None
+    assert RAMCacheDataset.from_dataset(wrapped).crop_context(0).coords == (3, 4, 4, 4)
+
+
 def test_plot_cached_subset(cache, tmp_path):
     import matplotlib
     matplotlib.use('Agg')
